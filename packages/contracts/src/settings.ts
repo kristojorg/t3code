@@ -2238,7 +2238,9 @@ export const idleCompactionPatch = (settings: IdleCompactionSettings, mode: Idle
 export const resolveIdleCompaction = (
   settings: Pick<ServerSettings, "providerInstances" | "compactIdleThreads" | "idleCompaction">,
   instanceId: ProviderInstanceId,
+  threadOverride?: IdleCompactionMode | null,
 ): IdleCompactionMode => {
+  if (threadOverride != null) return threadOverride;
   const instance = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;

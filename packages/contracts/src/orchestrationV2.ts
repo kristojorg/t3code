@@ -610,6 +610,10 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+/** What a thread may set in place of the server's idle compaction mode. */
+export const ThreadIdleCompactionOverride = Schema.Literals(["beforeCacheExpires", "off"]);
+export type ThreadIdleCompactionOverride = typeof ThreadIdleCompactionOverride.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -673,6 +677,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
+  /** Overrides the server's idle compaction mode. Absent or null: follows settings. */
+  idleCompaction: Schema.optional(Schema.NullOr(ThreadIdleCompactionOverride)),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -3837,6 +3843,8 @@ export const OrchestrationV2Command = Schema.Union([
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
+    /** Null returns the thread to the server's idle compaction mode. */
+    idleCompaction: Schema.optional(Schema.NullOr(ThreadIdleCompactionOverride)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   }),

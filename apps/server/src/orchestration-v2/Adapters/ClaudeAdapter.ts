@@ -15893,14 +15893,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               if (request.dialogKind !== "resume_return") {
                 return { behavior: "cancelled" as const };
               }
+              const threadIdleCompaction = (yield* Ref.get(activeTurn))?.input.appThread
+                .idleCompaction;
               const idleCompaction = Option.isSome(serverSettings)
                 ? yield* serverSettings.value.getSettings.pipe(
                     Effect.map((settings) =>
-                      resolveIdleCompaction(settings, adapterOptions.instanceId),
+                      resolveIdleCompaction(
+                        settings,
+                        adapterOptions.instanceId,
+                        threadIdleCompaction,
+                      ),
                     ),
-                    Effect.orElseSucceed(() => adapterOptions.settings.idleCompaction),
+                    Effect.orElseSucceed(
+                      () => threadIdleCompaction ?? adapterOptions.settings.idleCompaction,
+                    ),
                   )
-                : adapterOptions.settings.idleCompaction;
+                : (threadIdleCompaction ?? adapterOptions.settings.idleCompaction);
               if (idleCompaction === "off") {
                 return { behavior: "completed" as const, result: "continue" as const };
               }

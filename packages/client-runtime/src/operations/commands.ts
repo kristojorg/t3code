@@ -154,6 +154,9 @@ export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly limitRecovery?:
     | import("@t3tools/contracts/orchestrationV2").OrchestrationV2LimitRecoveryUpdate
     | null;
+  readonly idleCompaction?:
+    | import("@t3tools/contracts/orchestrationV2").ThreadIdleCompactionOverride
+    | null;
   readonly title?: string;
   readonly modelSelection?: ModelSelection;
   readonly branch?: string | null;
@@ -810,10 +813,12 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
       input.worktreePath !== undefined ||
       input.regenerateTitle !== undefined ||
       input.linkedPullRequest !== undefined ||
-      input.limitRecovery !== undefined
+      input.limitRecovery !== undefined ||
+      input.idleCompaction !== undefined
     ) {
       result = yield* dispatch({
         type: "thread.metadata.update",
+        ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
         ...(input.limitRecovery === undefined ? {} : { limitRecovery: input.limitRecovery }),
         commandId,
         threadId: input.threadId,

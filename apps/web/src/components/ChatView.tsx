@@ -3097,6 +3097,7 @@ export default function ChatView(props: ChatViewProps) {
     resolveIdleCompaction(
       settings,
       activeProviderInstanceId ?? ProviderInstanceId.make("claudeAgent"),
+      serverProjection?.thread.idleCompaction,
     ) !== "off" &&
     !resumeCompactionPermanentlyDismissed &&
     !nativeResumeCompactionDismissed &&

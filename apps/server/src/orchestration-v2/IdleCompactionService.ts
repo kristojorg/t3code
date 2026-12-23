@@ -69,7 +69,11 @@ export const make = Effect.gen(function* () {
         const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
           ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
           : thread.providerInstanceId === "claudeAgent";
-        const mode = resolveIdleCompaction(current, thread.providerInstanceId);
+        const mode = resolveIdleCompaction(
+          current,
+          thread.providerInstanceId,
+          thread.idleCompaction,
+        );
         if (
           !claudeInstance ||
           mode === "off" ||
@@ -111,7 +115,11 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
-        const recordsMode = resolveIdleCompaction(current, records.thread.providerInstanceId);
+        const recordsMode = resolveIdleCompaction(
+          current,
+          records.thread.providerInstanceId,
+          records.thread.idleCompaction,
+        );
         if (
           recordsMode === "off" ||
           (recordsMode !== "beforeCacheExpires" && nextRunMs === null) ||
@@ -200,6 +208,22 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  /** Turning compaction on for a thread that is already idle has no completed run to start it. */
+  const compactAfterOverride = Effect.fn("IdleCompactionService.compactAfterOverride")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      const run = runs.at(-1);
+      if (run?.status === "completed") yield* compactWhenDue(threadId, run);
+    },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catch((cause) => Effect.logWarning("idle compaction skipped", { threadId, cause })),
+      ),
+  );
+
   const start = Effect.fn("IdleCompactionService.start")(function* () {
     // Keyed by thread: a newer completed run replaces the waiting timer.
     const timers = yield* FiberMap.make<ThreadId>();
@@ -207,7 +231,10 @@ export const make = Effect.gen(function* () {
       Stream.runForEach(orchestrator.streamReactorEvents("lifecycle"), (event) =>
         event.type === "run.updated" && event.payload.status === "completed"
           ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload))
-          : Effect.void,
+          : // Null too: clearing an "off" override can return the thread to a server that compacts.
+            event.type === "thread.metadata-updated" && event.payload.idleCompaction !== undefined
+            ? FiberMap.run(timers, event.threadId, compactAfterOverride(event.threadId))
+            : Effect.void,
       ),
     );
   });
