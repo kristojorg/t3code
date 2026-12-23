@@ -22,6 +22,8 @@ const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
 const LEAD_MS = 2 * 60_000;
+// Other providers report no cache expiry, so their threads compact as if it were an hour.
+const ASSUMED_CACHE_TTL_MS = 60 * 60_000;
 const CLAUDE_SESSION_CRON_TASK_PREFIX = "claude-session-cron:";
 
 // ScheduleWakeup and session crons live only in the Claude process without
@@ -77,10 +79,9 @@ export type IdleCompactionRecords = Pick<
 >;
 
 /**
- * When an idle Claude thread should compact, or null when it should not. The
- * window ends when the prompt cache of Claude's last request expires (1h on
- * subscriptions, 5m on API keys); compacting after that pays a full uncached
- * read.
+ * When an idle thread should compact, or null when it should not. The window ends when Claude's
+ * prompt cache expires (1h on subscriptions, 5m on API keys), after which compacting pays a full
+ * uncached read. Other providers, only in threads that turned it on, use a fixed hour.
  */
 export function idleCompactionWindow(
   {
@@ -141,9 +142,9 @@ export function idleCompactionWindow(
   const providerThread = providerThreads.find(
     (candidate) => candidate.id === thread.activeProviderThreadId,
   );
-  // The thread's current selection receives the /compact, so it must still be this Claude session.
+  // The thread's current selection receives the /compact, so it must still be this session.
   if (
-    providerThread?.driver !== "claudeAgent" ||
+    providerThread === undefined ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
     latestRun.providerInstanceId !== thread.providerInstanceId ||
@@ -152,8 +153,20 @@ export function idleCompactionWindow(
   )
     return null;
   const usage = latestTokenUsage(providerTurns, providerThread.id);
-  if ((usage?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
-  const endMs = promptCacheEndMs(usage);
+  const isClaude = providerThread.driver === "claudeAgent";
+  // Only Claude's background work is known to survive a /compact.
+  if (
+    !isClaude &&
+    (thread.idleCompaction !== "beforeCacheExpires" || pendingNativeBackgroundWork.length > 0)
+  )
+    return null;
+  // ACP providers report usage on the provider thread instead of its turns.
+  const usedTokens =
+    usage?.usedTokens ?? (isClaude ? undefined : providerThread.contextUsage?.usedTokens);
+  if ((usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
+  const endMs = isClaude
+    ? promptCacheEndMs(usage)
+    : DateTime.toEpochMillis(latestRun.completedAt) + ASSUMED_CACHE_TTL_MS;
   if (endMs === null || nowMs >= endMs) return null;
   return {
     runId: latestRun.id,

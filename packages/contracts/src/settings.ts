@@ -2257,7 +2257,9 @@ export const idleCompactionPatch = (settings: IdleCompactionSettings, mode: Idle
 export const resolveIdleCompaction = (
   settings: Pick<ServerSettings, "providerInstances" | "compactIdleThreads" | "idleCompaction">,
   instanceId: ProviderInstanceId,
+  threadOverride?: IdleCompactionMode | null,
 ): IdleCompactionMode => {
+  if (threadOverride != null) return threadOverride;
   const instance = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
@@ -2266,6 +2268,23 @@ export const resolveIdleCompaction = (
     Option.getOrElse(() => "default" as const),
   );
   return override === "default" ? globalIdleCompaction(settings) : override;
+};
+
+/** The settings cover Claude only; a thread on another provider compacts when it says so. */
+export const resolveThreadIdleCompaction = (
+  settings: Parameters<typeof resolveIdleCompaction>[0],
+  thread: {
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly idleCompaction?: IdleCompactionMode | null | undefined;
+  },
+): IdleCompactionMode => {
+  const { providerInstanceId: instanceId, idleCompaction } = thread;
+  const driver = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]?.driver
+    : instanceId;
+  return driver === "claudeAgent"
+    ? resolveIdleCompaction(settings, instanceId, idleCompaction)
+    : (idleCompaction ?? "off");
 };
 
 export const ServerSettingsOperation = Schema.Literals([

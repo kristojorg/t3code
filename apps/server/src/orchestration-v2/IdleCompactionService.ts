@@ -1,8 +1,9 @@
 import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { IDLE_COMPACTION_TEXT } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { type ScheduledTask, scheduledTaskThreadMode } from "@t3tools/contracts/scheduledTask";
 import {
-  resolveIdleCompaction,
+  resolveThreadIdleCompaction,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
@@ -12,6 +13,7 @@ import * as FiberMap from "effect/FiberMap";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -33,7 +35,7 @@ function nextRunInThreadMs(task: ScheduledTask, threadId: ThreadId): number | nu
 }
 
 /**
- * Sends `/compact` to an idle Claude thread shortly before its prompt cache expires, or right
+ * Sends `/compact` to an idle thread shortly before its prompt cache expires, or right
  * away after a scheduled run when the next task to continue it runs after expiry (Codex's cache
  * never expires). Timers live in memory, so a restart skips compactions still waiting.
  */
@@ -44,6 +46,20 @@ export const make = Effect.gen(function* () {
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+
+  const supportsCompact = Effect.fn("IdleCompactionService.supportsCompact")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    if (Option.isNone(providerRegistry)) return true;
+    const providers = yield* providerRegistry.value.getProviders;
+    return providers.some(
+      (provider) =>
+        provider.instanceId === instanceId &&
+        (provider.driver === "claudeAgent" ||
+          provider.slashCommands.some((command) => command.name === "compact")),
+    );
+  });
 
   /** When the task behind this message next continues the thread, or null to not compact for it. */
   const scheduledContinuation = Effect.fn("IdleCompactionService.scheduledContinuation")(function* (
@@ -77,12 +93,8 @@ export const make = Effect.gen(function* () {
       while (true) {
         const current = yield* settings.getSettings;
         const thread = yield* projections.getThread(threadId);
-        const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
-          ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
-          : thread.providerInstanceId === "claudeAgent";
-        const mode = resolveIdleCompaction(current, thread.providerInstanceId);
+        const mode = resolveThreadIdleCompaction(current, thread);
         if (
-          !claudeInstance ||
           mode === "off" ||
           !resolveProjectProviderInstanceEnabled(
             current,
@@ -124,7 +136,7 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
-        const recordsMode = resolveIdleCompaction(current, records.thread.providerInstanceId);
+        const recordsMode = resolveThreadIdleCompaction(current, records.thread);
         if (
           recordsMode === "off" ||
           (recordsMode !== "beforeCacheExpires" && scheduled === null) ||
@@ -149,6 +161,8 @@ export const make = Effect.gen(function* () {
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const window = idleCompactionWindow(records, nowMs);
         if (window?.runId !== run.id) return;
+        // A provider without /compact would read it as a prompt.
+        if (!(yield* supportsCompact(records.thread.providerInstanceId))) return;
         // The next scheduled run would miss the cache, so compact while it is warm, unless
         // this run's own native background work is still running.
         let compactNow =
@@ -221,6 +235,22 @@ export const make = Effect.gen(function* () {
       ),
   );
 
+  /** Turning compaction on for a thread that is already idle has no completed run to start it. */
+  const compactAfterOverride = Effect.fn("IdleCompactionService.compactAfterOverride")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      const run = runs.at(-1);
+      if (run?.status === "completed") yield* compactWhenDue(threadId, run);
+    },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catch((cause) => Effect.logWarning("idle compaction skipped", { threadId, cause })),
+      ),
+  );
+
   const start = Effect.fn("IdleCompactionService.start")(function* () {
     // Keyed by thread: a newer completed run replaces the waiting timer.
     const timers = yield* FiberMap.make<ThreadId>();
@@ -228,7 +258,10 @@ export const make = Effect.gen(function* () {
       Stream.runForEach(orchestrator.streamReactorEvents("lifecycle"), (event) =>
         event.type === "run.updated" && event.payload.status === "completed"
           ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload))
-          : Effect.void,
+          : // Null too: clearing an "off" override can return the thread to a server that compacts.
+            event.type === "thread.metadata-updated" && event.payload.idleCompaction !== undefined
+            ? FiberMap.run(timers, event.threadId, compactAfterOverride(event.threadId))
+            : Effect.void,
       ),
     );
   });

@@ -377,6 +377,18 @@ describe("idleCompactionWindow", () => {
       { ...codex.providerThreads[0]!, driver: ProviderDriverKind.make("codex") },
     ];
     expect(idleCompactionWindow(codex, NOW_MS)).toBeNull();
+    // Opted in, it compacts an hour after its run, whatever its cache does.
+    codex.thread = { ...codex.thread, idleCompaction: "beforeCacheExpires" };
+    codex.providerTurns = records().providerTurns;
+    expect(idleCompactionWindow(codex, NOW_MS)?.endMs).toBe(NOW_MS + 60 * MINUTE_MS);
+    expect(idleCompactionWindow(codex, NOW_MS + 60 * MINUTE_MS)).toBeNull();
+    // ACP providers report usage on the provider thread only.
+    codex.providerTurns = [];
+    expect(idleCompactionWindow(codex, NOW_MS)).toBeNull();
+    codex.providerThreads = [
+      { ...codex.providerThreads[0]!, contextUsage: { usedTokens: 250_000 } },
+    ];
+    expect(idleCompactionWindow(codex, NOW_MS)).not.toBeNull();
     const switched = records(cache);
     switched.thread = { ...switched.thread, providerInstanceId: ProviderInstanceId.make("codex") };
     expect(idleCompactionWindow(switched, NOW_MS)).toBeNull();
@@ -423,11 +435,14 @@ describe("IdleCompactionService", () => {
     { mode: "onReturn", reads: 0 },
     { mode: "beforeCacheExpires", reads: 1 },
     { mode: "beforeCacheExpires", override: "off", reads: 0 },
+    { mode: "beforeCacheExpires", thread: "off", reads: 0 },
+    { mode: "off", thread: "beforeCacheExpires", reads: 1 },
+    { mode: "beforeCacheExpires", thread: null, reads: 1 },
     { mode: "beforeCacheExpires", projectDisabled: true, reads: 0 },
     { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
   ] as const)(
-    "loads history only for eligible idle compaction: $mode/$override/$projectDisabled/$instance/$unconfigured",
+    "loads history only for eligible idle compaction: $mode/$override/$thread/$projectDisabled/$instance/$unconfigured",
     (scenario) => {
       const test = {
         override: "default",
@@ -445,6 +460,7 @@ describe("IdleCompactionService", () => {
           ...base,
           thread: {
             ...base.thread,
+            ...("thread" in test ? { idleCompaction: test.thread } : {}),
             providerInstanceId: selectedInstance,
             modelSelection: { ...base.thread.modelSelection, instanceId: selectedInstance },
           },
@@ -527,6 +543,71 @@ describe("IdleCompactionService", () => {
         expect(dispatches).toBe(test.reads);
       });
     },
+  );
+
+  it.effect("stores and clears a thread's override through a metadata update", () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: seedEventsFromRecords(records(), "stored") });
+      for (const idleCompaction of ["off", undefined, null] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`override:${idleCompaction}`),
+          threadId,
+          ...(idleCompaction === undefined ? { title: "Renamed" } : { idleCompaction }),
+        });
+        const thread = yield* projections.getThread(threadId);
+        expect(thread.idleCompaction).toBe(idleCompaction === null ? null : "off");
+      }
+    }).pipe(Effect.provide(makeIdleCompactionRuntime({ settings: {} }))),
+  );
+
+  it.effect.each(["claudeAgent", "codex"])(
+    "compacts an already idle %s thread when its override turns compaction on",
+    (driver) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS + (driver === "codex" ? 58 * MINUTE_MS : 0));
+        const data = records({ cacheExpiresInMs: 2 * MINUTE_MS });
+        const providerInstanceId = ProviderInstanceId.make(driver);
+        data.thread = { ...data.thread, providerInstanceId };
+        data.runs = data.runs.map((run) => ({ ...run, providerInstanceId }));
+        data.providerThreads = data.providerThreads.map((thread) => ({
+          ...thread,
+          driver: ProviderDriverKind.make(driver),
+          providerInstanceId,
+        }));
+        const dispatched: Array<string> = [];
+        const dispatchedSignal = yield* Deferred.make<void>();
+        const runtimeLayer = makeIdleCompactionRuntime({
+          settings: { idleCompaction: "off" },
+          onDispatch: (commandId) => {
+            dispatched.push(commandId);
+            Deferred.doneUnsafe(dispatchedSignal, Effect.void);
+          },
+        });
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: seedEventsFromRecords(data, "override") });
+          const service = yield* IdleCompactionService.make;
+          yield* service.start();
+          yield* Effect.yieldNow;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("override-on"),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: at(),
+                payload: { ...data.thread, idleCompaction: "beforeCacheExpires" },
+              },
+            ],
+          });
+          yield* Deferred.await(dispatchedSignal);
+        }).pipe(Effect.provide(runtimeLayer));
+        expect(dispatched).toEqual(["server:idle-compact:idle-thread:run-1"]);
+      }),
   );
 
   it.effect("keeps the latest run's compaction when an earlier run reports completed again", () =>
