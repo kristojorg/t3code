@@ -14,6 +14,7 @@ import * as Ref from "effect/Ref";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
+import { allowedTools } from "./mcpAllowedTools.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
@@ -79,7 +80,8 @@ export class McpGateway extends Context.Service<
   {
     /**
      * Records the thread's upstreams and returns its tools with every server T3 holds a sign-in
-     * for pointed at the gateway. Off, or for another provider, the tools come back unchanged.
+     * for pointed at the gateway. Off, or for another provider, the tools come back unchanged,
+     * except that a server limited to some tools never reaches the agent another way.
      */
     readonly route: (input: McpGatewayRouteInput) => Effect.Effect<McpProviderSessionTools>;
     /** Command servers join once their adapter knows what environment the agent gives them. */
@@ -174,19 +176,27 @@ const make = Effect.gen(function* () {
   const route = Effect.fn("McpGateway.route")(function* (input: McpGatewayRouteInput) {
     if (!input.enabled) {
       yield* removeWhere((threadId) => threadId === input.threadId);
-      return input.tools;
+      // Only the gateway can hide tools, so without it a limited server is left out.
+      const unlimited = input.tools.servers.filter(
+        ({ transport }) => allowedTools(transport) === undefined,
+      );
+      return unlimited.length === input.tools.servers.length
+        ? input.tools
+        : agentTools(unlimited, input.tools.disabledSkills, input.tools.disabledAgentMcpServers);
     }
     const candidates = new Map<string, McpGatewayUpstream>();
     const routed = new Set<string>();
     const servers: Array<ResolvedMcpServer> = [];
     for (const server of input.tools.servers) {
       const upstream = asUpstream(server);
+      const limited = allowedTools(server.transport) !== undefined;
       if (upstream === undefined) {
+        if (limited) continue;
         servers.push(withoutConfiguredSecret(server));
         continue;
       }
       candidates.set(server.name, upstream);
-      if (!(yield* oauth.holdsToken(server))) {
+      if (!limited && !(yield* oauth.holdsToken(server))) {
         servers.push(withoutConfiguredSecret(server));
         continue;
       }

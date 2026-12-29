@@ -75,6 +75,10 @@ servers reaches them through T3 Code, which keeps the sign-in out of the agent's
 was already signed in to a server you added here, sign in once more in T3 Code. To leave sign-in to
 an agent, keep the server in that agent's own config instead.
 
+To give agents only some of a server's tools, add the header `X-T3-Tools` to a server that T3 Code
+signs in to, with the names of those tools: `"X-T3-Tools": "search, execute"`. Agents can neither see
+nor call the others. T3 Code reads the header itself and doesn't send it to the server.
+
 The gateway also starts your T3 Code command servers on demand, for every agent that gets them. The
 first session starts the server and saves the tool list the agent receives. Later sessions in the same project,
 including other worktrees, see those tools immediately and start the server on first use.

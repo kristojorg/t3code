@@ -139,7 +139,7 @@ const mockUpstream = Effect.acquireRelease(
             const message = JSON.parse(body) as {
               id?: number | string;
               method?: string;
-              params?: { name?: string; protocolVersion?: string };
+              params?: { name?: string; protocolVersion?: string; cursor?: string };
             };
             const event = (value: unknown) => `event: message\ndata: ${JSON.stringify(value)}\n\n`;
             if (message.id === undefined || message.method === undefined) {
@@ -206,19 +206,20 @@ const mockUpstream = Effect.acquireRelease(
               return;
             }
             if (message.method === "tools/list") {
-              return json(200, {
+              const listed = {
                 jsonrpc: "2.0",
                 id: message.id,
                 result: {
-                  tools: [
-                    {
-                      name: "echo",
-                      description: "Echo the given text back.",
-                      inputSchema: { type: "object", properties: { text: { type: "string" } } },
-                    },
-                  ],
+                  tools: ["echo", "execute", "call"].map((name) => ({
+                    name,
+                    description: "Echo the given text back.",
+                    inputSchema: { type: "object", properties: { text: { type: "string" } } },
+                  })),
                 },
-              });
+              };
+              if (message.params?.cursor !== "events") return json(200, listed);
+              response.writeHead(200, { "content-type": "text/event-stream" });
+              return void response.end(event(listed));
             }
             return json(
               200,
@@ -773,6 +774,70 @@ it.live("refuses every request it can't tie to the routed session and current se
       413,
     );
     assert.deepStrictEqual(upstream.hits, []);
+  }).pipe(Effect.scoped),
+);
+
+it.live("gives agents only the tools a server's X-T3-Tools header names", () =>
+  Effect.gen(function* () {
+    const { gateway, route, services, upstream, logs, servers } = yield* setup;
+    if (logs.transport.type !== "http") return assert.fail();
+    const limit = (server: ResolvedMcpServer): ResolvedMcpServer =>
+      server.transport.type !== "http"
+        ? server
+        : {
+            ...server,
+            transport: {
+              ...server.transport,
+              headers: [
+                ...server.transport.headers,
+                { name: "x-t3-tools", value: "search, execute", sensitive: true },
+              ],
+            },
+          };
+    servers.splice(0, servers.length, ...servers.map(limit));
+
+    // Without the gateway nothing could hide the tools, so the agent doesn't get the server.
+    assert.deepStrictEqual(
+      (yield* route(false)).servers.map(({ name }) => name),
+      ["files"],
+    );
+    // Signed in or not, the agent only ever learns T3's own address for it.
+    for (const { name, transport } of (yield* route()).servers) {
+      if (transport.type !== "http") continue;
+      assert.strictEqual(transport.url, `http://127.0.0.1:3773/mcp/up/${name}`);
+      assert.deepStrictEqual(
+        transport.headers.map((header) => header.name),
+        ["Authorization"],
+      );
+    }
+    assert.isTrue(yield* gateway.routes(threadA, "docs"));
+
+    const { handler } = yield* handlerFor(services, { servers });
+    const send = Effect.fnUntraced(function* (body: string) {
+      const response = yield* call(handler, "/mcp/up/logs", { bearer: "session-a", body });
+      return { status: response.status, text: yield* Effect.promise(() => response.text()) };
+    });
+    for (const params of [{}, { cursor: "events" }]) {
+      const { text } = yield* send(rpc("tools/list", 2, params));
+      const names = [...text.matchAll(/"name":"(\w+)"/g)].map((match) => match[1]);
+      assert.deepStrictEqual(names, ["execute"]);
+    }
+
+    upstream.hits.length = 0;
+    const hidden = rpc("tools/call", 3, { name: "call" });
+    assert.include((yield* send(hidden)).text, '"error"');
+    assert.include((yield* send(rpc("tools/call", 3))).text, '"error"');
+    assert.strictEqual((yield* send(`[${hidden}]`)).status, 400);
+    assert.strictEqual((yield* send(hidden.slice(1))).status, 400);
+    assert.strictEqual(upstream.hits.length, 0);
+
+    const code = "return await tools.inbox.list({})";
+    const ran = yield* send(rpc("tools/call", 4, { name: "execute", arguments: { code } }));
+    assert.include(ran.text, "done");
+    assert.strictEqual(upstream.hits.length, 1);
+    assert.include(upstream.hits[0]!.body, code);
+    assert.strictEqual(upstream.hits[0]!.headers["x-team"], "core");
+    assert.isUndefined(upstream.hits[0]!.headers["x-t3-tools"]);
   }).pipe(Effect.scoped),
 );
 

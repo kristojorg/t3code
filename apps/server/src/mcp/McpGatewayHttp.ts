@@ -26,6 +26,7 @@ import * as McpClientOAuth from "./McpClientOAuth.ts";
 import * as McpGateway from "./McpGateway.ts";
 import { answerForms, type FormReply, offerForms } from "./McpGatewayForms.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
+import { allowedTools, checkToolCall, hideTools, isAllowedToolsHeader } from "./mcpAllowedTools.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
 
@@ -202,6 +203,13 @@ const makeHandler = Effect.gen(function* () {
       return yield* route.handle(method, sessionId, body);
     }
     const { upstream } = route;
+    const tools = allowedTools(upstream.transport);
+    if (tools !== undefined && body !== undefined) {
+      const checked = checkToolCall(body, tools);
+      if (checked === undefined) return HttpServerResponse.empty({ status: 400 });
+      if (checked.refusal !== undefined) return HttpServerResponse.jsonUnsafe(checked.refusal);
+      body = checked.body;
+    }
     const presenter = yield* mcpSessions.elicitationPresenter(threadId);
     const offering =
       body === undefined || sessionId !== undefined || presenter === undefined
@@ -220,7 +228,7 @@ const makeHandler = Effect.gen(function* () {
     // Header names are case-insensitive; the configured Authorization must not outlive the token.
     const configured = Object.fromEntries(
       Object.entries(mcpServerVariableRecord(upstream.transport.headers)).filter(
-        ([header]) => header.toLowerCase() !== "authorization",
+        ([header]) => header.toLowerCase() !== "authorization" && !isAllowedToolsHeader(header),
       ),
     );
     // Scoped to this request, so an agent that hangs up cancels the upstream call too.
@@ -353,7 +361,9 @@ const makeHandler = Effect.gen(function* () {
         ),
       );
     // Revoking the credential or changing settings ends a stream already open.
-    const events = response.stream.pipe(Stream.interruptWhen(route.ended));
+    const relayed = response.stream.pipe(Stream.interruptWhen(route.ended));
+    const events =
+      tools === undefined ? relayed : hideTools(relayed, tools, headers["content-type"]);
     return HttpServerResponse.stream(
       session?.answersForms === true && headers["content-type"]?.startsWith("text/event-stream")
         ? answerForms(events, {
