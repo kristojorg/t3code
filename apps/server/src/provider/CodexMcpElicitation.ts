@@ -33,8 +33,12 @@ const McpElicitationMetadata = Schema.Struct({
     ),
   ),
 });
-const CodexMcpToolApprovalMetadata = Schema.Struct({
+const CodexMcpToolApproval = Schema.Struct({
   codex_approval_kind: Schema.Literal("mcp_tool_call"),
+});
+const isCodexMcpToolApproval = Schema.is(CodexMcpToolApproval);
+const CodexMcpToolApprovalMetadata = Schema.Struct({
+  ...CodexMcpToolApproval.fields,
   tool_name: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/)),
   persist: Schema.Array(Schema.String),
 });
@@ -357,4 +361,16 @@ export function toMcpElicitationResponse(
     ...(persist ? { _meta: { persist } } : {}),
     ...(form ? { content } : {}),
   };
+}
+
+/**
+ * Whether accepting tells the server nothing but that a person agreed, so Full Access can't answer
+ * for them. Codex's own tool approvals look the same, but those are what Full Access waives.
+ */
+export function mcpElicitationRequiresConfirmation(
+  payload: EffectCodexSchema.McpServerElicitationRequestParams,
+): boolean {
+  if (isCodexMcpToolApproval(payload._meta)) return false;
+  const { action, content } = toMcpElicitationResponse(payload, "accept");
+  return action === "accept" && Object.keys(content ?? {}).length === 0;
 }

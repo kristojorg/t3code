@@ -1043,6 +1043,13 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       expectedOwn: false,
     },
     {
+      serverName: "executor",
+      asked: false,
+      runtimeMode: "full-access" as const,
+      decision: "decline" as const,
+      expectedOwn: false,
+    },
+    {
       serverName: "t3-code",
       asked: false,
       runtimeMode: "auto-accept-edits" as const,
@@ -1086,7 +1093,10 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         const turn = yield* thread.startTurn("Open a pull request.", {
           runtimePolicy: { runtimeMode },
         });
-        const request = yield* turn.awaitRequest();
+        const request = yield* turn
+          .awaitRequest()
+          .pipe(Effect.raceFirst(turn.awaitTerminal().pipe(Effect.as(undefined))));
+        assert.isDefined(request, "the turn ended without asking");
         const item = harness.turnItems().findLast((entry) => entry.type === "approval_request");
         assert.deepInclude(item, { prompt: message });
         if (expectedOwn) {

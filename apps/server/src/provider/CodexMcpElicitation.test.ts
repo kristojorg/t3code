@@ -6,6 +6,7 @@ import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 import {
   describeMcpElicitation,
   mcpElicitationOffersSessionApproval,
+  mcpElicitationRequiresConfirmation,
   toMcpElicitationResponse,
 } from "./CodexMcpElicitation.ts";
 
@@ -120,6 +121,26 @@ describe("Codex MCP elicitation approvals", () => {
       NodeAssert.equal(mcpElicitationOffersSessionApproval(form(["once", denial])), false);
     }
     NodeAssert.equal(mcpElicitationOffersSessionApproval(form(["once"])), false);
+  });
+
+  it("leaves a bare yes to a person, but not Codex's own tool approvals", () => {
+    type FormRequest = Extract<
+      EffectCodexSchema.McpServerElicitationRequestParams,
+      { readonly mode: "form" }
+    >;
+    const form = (
+      properties: FormRequest["requestedSchema"]["properties"],
+      _meta: FormRequest["_meta"] = null,
+    ): FormRequest => ({ ...request, _meta, requestedSchema: { type: "object", properties } });
+    const optionalNote = { note: { type: "string" } } as const;
+
+    NodeAssert.equal(mcpElicitationRequiresConfirmation(form({})), true);
+    NodeAssert.equal(mcpElicitationRequiresConfirmation(form(optionalNote)), true);
+    NodeAssert.equal(
+      mcpElicitationRequiresConfirmation(form({}, { codex_approval_kind: "mcp_tool_call" })),
+      false,
+    );
+    NodeAssert.equal(mcpElicitationRequiresConfirmation(request), false);
   });
 
   it("does not approve URL elicitations without opening their requested URL", () => {
