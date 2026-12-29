@@ -37,6 +37,8 @@ const oauthServer = (
     readonly discovery?: "standard" | "oidc-appended" | "challenge";
     /** Metadata past the size T3 reads. */
     readonly oversizedMetadata?: boolean;
+    /** The resource a metadata document names, from the query it was asked with. */
+    readonly resource?: (base: string, query: URLSearchParams, document: string) => string;
   } = {},
 ) =>
   Effect.acquireRelease(
@@ -68,17 +70,18 @@ const oauthServer = (
               const path = (request.url ?? "").split("?")[0] ?? "";
               const issuer =
                 options.issuer ?? (discovery === "oidc-appended" ? `${base}/tenant` : base);
+              const { search, searchParams } = new URL(request.url ?? "", base);
               const resourceDocument = {
-                resource: `${base}/mcp`,
+                resource: options.resource?.(base, searchParams, path) ?? `${base}/mcp`,
                 authorization_servers: [options.authorizationServer ?? issuer],
               };
               if (path.startsWith("/.well-known/oauth-protected-resource")) {
                 return discovery === "challenge" ? json(404, {}) : json(200, resourceDocument);
               }
-              if (discovery === "challenge" && path === "/prm") return json(200, resourceDocument);
-              if (discovery === "challenge" && path === "/mcp" && request.method === "GET") {
+              if (path === "/prm") return json(200, resourceDocument);
+              if (path === "/mcp" && request.method === "GET") {
                 response.writeHead(401, {
-                  "www-authenticate": `Bearer resource_metadata="${base}/prm"`,
+                  "www-authenticate": `Bearer resource_metadata="${base}/prm${search}"`,
                 });
                 return response.end();
               }
@@ -491,6 +494,57 @@ it.effect("finds metadata under an issuer's path and in a sign-in challenge", ()
         transport: { type: "http", url: mock.url, headers: [] },
       };
       assert.strictEqual(yield* oauth.status(server), "signedOut", discovery);
+    }
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("signs in to a server whose address is scoped by its query", () =>
+  Effect.gen(function* () {
+    const oauth = yield* McpClientOAuth.McpClientOAuth;
+    // As Executor does: each document lists the parameters it was asked with in one fixed order.
+    const scoped = (base: string, query: URLSearchParams) =>
+      query.size === 0
+        ? `${base}/mcp`
+        : `${base}/mcp?connection=${query.get("connection")}&elicitation_mode=${query.get("elicitation_mode")}`;
+    for (const [name, resource] of [
+      ["well-known", scoped],
+      // Its well-known documents ignore the query; only the challenge leads to this connection's.
+      [
+        "challenge",
+        (base: string, query: URLSearchParams, document: string) =>
+          document === "/prm" ? scoped(base, query) : `${base}/mcp`,
+      ],
+    ] as const) {
+      const mock = yield* oauthServer({ resource });
+      const canonical = `${mock.url}?connection=abc&elicitation_mode=native`;
+      for (const url of [canonical, `${mock.url}?elicitation_mode=native&connection=abc`]) {
+        const { authorizationUrl } = yield* oauth.start({
+          name,
+          transport: { type: "http", url, headers: [] },
+        });
+        assert.strictEqual(new URL(authorizationUrl).searchParams.get("resource"), canonical, name);
+      }
+    }
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("refuses metadata that names another resource", () =>
+  Effect.gen(function* () {
+    const oauth = yield* McpClientOAuth.McpClientOAuth;
+    for (const resource of [
+      () => "https://elsewhere.example/mcp?connection=abc&mode=native",
+      (base: string) => `${base}/other?connection=abc&mode=native`,
+      (base: string) => `${base}/mcp?connection=xyz&mode=native`,
+      (base: string) => `${base}/mcp?connection=abc`,
+      (base: string) => `${base}/mcp?connection=abc&mode=native&admin=1`,
+      (base: string) => `${base}/mcp`,
+    ]) {
+      const mock = yield* oauthServer({ resource });
+      const server: ResolvedMcpServer = {
+        name: "mismatched",
+        transport: { type: "http", url: `${mock.url}?connection=abc&mode=native`, headers: [] },
+      };
+      assert.strictEqual(yield* oauth.status(server), "noSignIn", resource(mock.base));
     }
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

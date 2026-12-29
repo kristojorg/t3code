@@ -68,6 +68,8 @@ const encodeRegistration = Schema.encodeEffect(
 );
 
 interface Discovery {
+  /** What sign-in requests call the server: the metadata's spelling of its address, if it has one. */
+  readonly resource: string;
   readonly issuer: string;
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
@@ -155,6 +157,26 @@ function parsePasted(text: string): URL | undefined {
 const sameIdentifier = (left: string, right: string) =>
   left.replace(/\/$/, "") === right.replace(/\/$/, "");
 
+/**
+ * Whether metadata names this resource (RFC 9728 §3.3). Servers that scope a connection by query
+ * list its parameters in their own order; the same ones in another order are the same resource.
+ */
+const namesResource = (named: string, resource: URL) => {
+  const parsed = parseCredentialDestination(named);
+  if (parsed === undefined) return false;
+  const queryOf = (url: URL) => {
+    const params = new URLSearchParams(url.search);
+    params.sort();
+    return params.toString();
+  };
+  return (
+    parsed.origin === resource.origin &&
+    sameIdentifier(parsed.pathname, resource.pathname) &&
+    queryOf(parsed) === queryOf(resource) &&
+    parsed.hash === resource.hash
+  );
+};
+
 const configuredOAuth = (server: ResolvedMcpServer) =>
   server.transport.type === "http" ? server.transport.oauth : undefined;
 const configuredSecret = (server: ResolvedMcpServer) =>
@@ -205,6 +227,7 @@ const grantMatches = (
 };
 
 function discoveryFrom(
+  url: string,
   issuer: string,
   protectedResource: Readonly<Record<string, unknown>> | undefined,
   authServer: Readonly<Record<string, unknown>> | undefined,
@@ -225,6 +248,7 @@ function discoveryFrom(
   const scopes = protectedResource?.scopes_supported;
   const methods = authServer?.token_endpoint_auth_methods_supported;
   return {
+    resource: stringOf(protectedResource?.resource) ?? url,
     issuer,
     authorizationEndpoint,
     tokenEndpoint,
@@ -369,14 +393,28 @@ const make = Effect.gen(function* () {
     if (cached !== undefined && now - cached.at < DISCOVERY_TTL_MS) return cached.value;
     const resource = parseCredentialDestination(url);
     if (resource === undefined) return null;
-    const resourcePath = resource.pathname === "/" ? "" : resource.pathname;
-    const protectedResource =
-      (yield* metadata(`${resource.origin}/.well-known/oauth-protected-resource${resourcePath}`)) ??
-      (yield* metadata(`${resource.origin}/.well-known/oauth-protected-resource`)) ??
-      (yield* challengedMetadata(resource));
-    // A resource document naming another resource describes some other server (RFC 9728 §3.3).
-    const named = stringOf(protectedResource?.resource);
-    if (named !== undefined && !sameIdentifier(named, url)) {
+    const wellKnown = `${resource.origin}/.well-known/oauth-protected-resource`;
+    // RFC 9728 §3.1 keeps the resource's query after its path.
+    const resourcePath = `${resource.pathname === "/" ? "" : resource.pathname}${resource.search}`;
+    let protectedResource: Readonly<Record<string, unknown>> | undefined;
+    let misnamed = false;
+    for (const read of [
+      metadata(`${wellKnown}${resourcePath}`),
+      metadata(wellKnown),
+      challengedMetadata(resource),
+    ]) {
+      const document = yield* read;
+      if (document === undefined) continue;
+      // A document naming another resource describes some other server (RFC 9728 §3.3). After
+      // one, only a document that names this resource counts.
+      const named = stringOf(document.resource);
+      if (named === undefined ? !misnamed : namesResource(named, resource)) {
+        protectedResource = document;
+        break;
+      }
+      misnamed = true;
+    }
+    if (protectedResource === undefined && misnamed) {
       discovered.set(url, { at: now, value: null });
       return null;
     }
@@ -393,7 +431,7 @@ const make = Effect.gen(function* () {
       (issuerPath === ""
         ? undefined
         : yield* metadata(`${issuer.origin}${issuerPath}/.well-known/openid-configuration`));
-    const value = discoveryFrom(issuer.toString(), protectedResource, authServer);
+    const value = discoveryFrom(url, issuer.toString(), protectedResource, authServer);
     discovered.set(url, { at: now, value });
     return value;
   });
@@ -546,7 +584,7 @@ const make = Effect.gen(function* () {
     params.set("state", state);
     params.set("code_challenge", challenge);
     params.set("code_challenge_method", "S256");
-    params.set("resource", url);
+    params.set("resource", discovery.resource);
     if (discovery.scopes.length > 0) params.set("scope", discovery.scopes.join(" "));
     // Google issues a refresh token only when asked for offline access.
     if (authorization.hostname.endsWith("google.com")) {
@@ -628,7 +666,7 @@ const make = Effect.gen(function* () {
         code,
         redirect_uri: attempt.redirectUri,
         code_verifier: attempt.verifier,
-        resource: attempt.url,
+        resource: attempt.discovery.resource,
       },
       {
         id: attempt.clientId,
@@ -648,7 +686,7 @@ const make = Effect.gen(function* () {
       ...(attempt.issuedClientSecret === undefined
         ? {}
         : { issuedClientSecret: attempt.issuedClientSecret }),
-      resource: attempt.url,
+      resource: attempt.discovery.resource,
       url: attempt.url,
     };
     // Under the refresh lock: a refresh already running must not overwrite the new grant. The
