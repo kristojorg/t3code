@@ -31,6 +31,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
 import { opensWindowsDrivePaths } from "../workspace/hostDrivePath.ts";
+import { forkBuildLabel } from "./forkBuildLabel.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -405,7 +406,7 @@ export const make = Effect.gen(function* () {
         });
       return {
         ...baseDescriptor,
-        label: name || machineLabel,
+        label: forkBuildLabel(name || machineLabel, packageJson.version),
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),
