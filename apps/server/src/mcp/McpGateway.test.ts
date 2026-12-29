@@ -18,8 +18,10 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -55,7 +57,8 @@ interface UpstreamHit {
 
 /**
  * An OAuth-protected MCP server: JSON for most methods, SSE for tools/call. A call to the tool
- * `slow` sends one event and holds the stream until released or the caller goes away.
+ * `slow` sends one event and holds the stream until released or the caller goes away; one to `ask`
+ * sends a form and finishes with whatever answer comes back.
  */
 const mockUpstream = Effect.acquireRelease(
   Effect.promise(
@@ -67,6 +70,10 @@ const mockUpstream = Effect.acquireRelease(
         readonly refused: Set<string>;
         /** Resolves when a held stream's caller disconnects. */
         readonly heldClosed: Promise<void>;
+        /** The next answer to a form, once per form. */
+        readonly nextAnswer: () => Promise<unknown>;
+        /** Tells the client that the open form no longer needs an answer. */
+        readonly withdrawForm: () => void;
         /** Resolves when a stalled call reached the upstream. */
         readonly stallArrived: Promise<void>;
         readonly releaseHeld: () => void;
@@ -75,6 +82,11 @@ const mockUpstream = Effect.acquireRelease(
         const hits: Array<UpstreamHit> = [];
         const refused = new Set<string>();
         let held: NodeHttp.ServerResponse | undefined;
+        let asking: { readonly call: number; readonly stream: NodeHttp.ServerResponse } | undefined;
+        const answers: Array<PromiseWithResolvers<unknown>> = [];
+        const answerAt = (index: number) => (answers[index] ??= Promise.withResolvers<unknown>());
+        let answered = 0;
+        let read = 0;
         let markClosed: () => void = () => undefined;
         const heldClosed = new Promise<void>((done) => (markClosed = done));
         let markStalled: () => void = () => undefined;
@@ -125,15 +137,44 @@ const mockUpstream = Effect.acquireRelease(
               );
             }
             const message = JSON.parse(body) as {
-              id?: number;
-              method: string;
+              id?: number | string;
+              method?: string;
               params?: { name?: string; protocolVersion?: string };
             };
-            if (message.id === undefined) {
-              response.writeHead(202);
-              return response.end();
-            }
             const event = (value: unknown) => `event: message\ndata: ${JSON.stringify(value)}\n\n`;
+            if (message.id === undefined || message.method === undefined) {
+              response.writeHead(202);
+              response.end();
+              if (message.method !== undefined) return;
+              answerAt(answered++).resolve({
+                ...message,
+                session: request.headers["mcp-session-id"],
+              });
+              asking?.stream.end(
+                event({
+                  jsonrpc: "2.0",
+                  id: asking.call,
+                  result: { content: [{ type: "text", text: "done" }] },
+                }),
+              );
+              return;
+            }
+            if (message.method === "tools/call" && message.params?.name === "ask") {
+              asking = { call: Number(message.id), stream: response };
+              response.writeHead(200, { "content-type": "text/event-stream" });
+              // Split inside an event, as a network does.
+              const form = event({
+                jsonrpc: "2.0",
+                id: "form-1",
+                method: "elicitation/create",
+                params: {
+                  message: "Send it?",
+                  requestedSchema: { type: "object", properties: {} },
+                },
+              });
+              response.write(`: keep-alive\n\n${form.slice(0, 30)}`);
+              return void setImmediate(() => response.write(form.slice(30)));
+            }
             if (message.method === "tools/call" && message.params?.name === "stall") {
               // Answers nothing until the caller goes away.
               held = response;
@@ -201,9 +242,19 @@ const mockUpstream = Effect.acquireRelease(
             refused,
             heldClosed,
             stallArrived,
+            nextAnswer: () => answerAt(read++).promise,
+            withdrawForm: () =>
+              asking?.stream.write(
+                `event: message\ndata: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "notifications/cancelled",
+                  params: { requestId: "form-1" },
+                })}\n\n`,
+              ),
             releaseHeld: () => held?.end(),
             close: () => {
               held?.destroy();
+              asking?.stream.destroy();
               server.close();
             },
           }),
@@ -269,6 +320,7 @@ const makeShared = () => {
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
     ),
     layerEventSink,
+    McpProviderSessions.layer,
     IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
   );
 };
@@ -351,6 +403,7 @@ const handlerFor = (
     | ProjectionStore.ProjectionStoreV2
     | EventSink.EventSinkV2
     | IdAllocator.IdAllocatorV2
+    | McpProviderSessions.McpProviderSessions
   >,
   options: { readonly servers: ReadonlyArray<ResolvedMcpServer> },
 ) =>
@@ -762,6 +815,134 @@ it.live("cancels the upstream call when the agent hangs up", () =>
     yield* Effect.promise(() => held.reader.cancel());
     yield* Effect.promise(() => upstream.heldClosed);
   }).pipe(Effect.scoped),
+);
+
+const formsInitialize = rpc("initialize", 1, {
+  protocolVersion: "2025-11-25",
+  capabilities: { elicitation: { form: {}, url: {} }, roots: { listChanged: true } },
+});
+
+const setupForms = Effect.gen(function* () {
+  const { gateway, route, services, upstream, servers } = yield* setup;
+  yield* route();
+  const routeAntigravity = gateway.route({
+    enabled: true,
+    providerInstanceId: antigravity,
+    threadId: threadAntigravity,
+    credentialId: "credential-antigravity",
+    endpoint: "http://127.0.0.1:3773/mcp",
+    authorizationHeader: "Bearer session-antigravity",
+    tools: agentTools(servers, []),
+  });
+  yield* routeAntigravity;
+  const { handler } = yield* handlerFor(services, { servers });
+  const ask = (bearer: string, id: number) =>
+    call(handler, "/mcp/up/logs", {
+      bearer,
+      body: rpc("tools/call", id, { name: "ask" }),
+      headers: { "mcp-session-id": "upstream-session", "mcp-protocol-version": "2025-11-25" },
+    });
+  return {
+    gateway,
+    upstream,
+    handler,
+    ask,
+    presentElicitations: Context.get(services, McpProviderSessions.McpProviderSessions)
+      .presentElicitations,
+  };
+});
+
+it.live("shows forms for an agent that dismisses them, and leaves other agents' to them", () =>
+  Effect.gen(function* () {
+    const { ask, handler, presentElicitations, upstream } = yield* setupForms;
+    const shown: Array<McpProviderSessions.McpElicitationForm> = [];
+    const answers: Array<McpProviderSessions.McpElicitationAnswer> = [
+      { action: "accept", content: {} },
+      { action: "decline" },
+    ];
+    yield* presentElicitations(threadAntigravity, {
+      present: (form) => Effect.sync(() => (shown.push(form), answers.shift()!)),
+      agentDismissesForms: true,
+    });
+    yield* call(handler, "/mcp/up/logs", { bearer: "session-antigravity", body: formsInitialize });
+    // T3 shows forms but can't open links for the agent, so it offers only the first.
+    assert.deepStrictEqual(JSON.parse(upstream.hits[0]!.body).params, {
+      protocolVersion: "2025-11-25",
+      capabilities: { elicitation: { form: {} }, roots: { listChanged: true } },
+    });
+    for (const result of [{ action: "accept", content: {} }, { action: "decline" }]) {
+      const called = yield* ask("session-antigravity", 7);
+      const events = yield* Effect.promise(() => called.text());
+      assert.notInclude(events, "elicitation/create");
+      assert.include(events, ": keep-alive");
+      assert.include(events, '"id":7,"result"');
+      assert.deepStrictEqual(yield* Effect.promise(upstream.nextAnswer), {
+        jsonrpc: "2.0",
+        id: "form-1",
+        result,
+        session: "upstream-session",
+      });
+      assert.strictEqual(upstream.hits.at(-1)?.headers.authorization, "Bearer first");
+      assert.strictEqual(upstream.hits.at(-1)?.headers["mcp-protocol-version"], "2025-11-25");
+    }
+    assert.lengthOf(shown, 2);
+    assert.deepInclude(shown[1], { serverName: "logs", message: "Send it?" });
+
+    // An agent that shows forms itself gets each one, and its own offer reaches the server.
+    yield* presentElicitations(threadA, {
+      present: () => Effect.die("the agent shows this one"),
+      agentDismissesForms: false,
+    });
+    yield* call(handler, "/mcp/up/logs", { bearer: "session-a", body: formsInitialize });
+    assert.strictEqual(upstream.hits.at(-1)?.body, formsInitialize);
+    const reader = (yield* ask("session-a", 8)).body!.getReader();
+    let events = "";
+    while (!events.includes("elicitation/create")) {
+      events += new TextDecoder().decode((yield* Effect.promise(() => reader.read())).value);
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live.each(["the agent hangs up", "the credential is revoked", "the server gives up"] as const)(
+  "takes a form's card away when $0",
+  (reason) =>
+    Effect.gen(function* () {
+      const { ask, gateway, handler, presentElicitations, upstream } = yield* setupForms;
+      const shown = yield* Deferred.make<void>();
+      const withdrawn = yield* Deferred.make<void>();
+      yield* presentElicitations(threadAntigravity, {
+        present: () =>
+          Deferred.succeed(shown, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(withdrawn, undefined)),
+          ),
+        agentDismissesForms: true,
+      });
+      yield* call(handler, "/mcp/up/logs", {
+        bearer: "session-antigravity",
+        body: formsInitialize,
+      });
+      const reader = (yield* ask("session-antigravity", 7)).body!.getReader();
+      const drained = Effect.promise(async () => {
+        while (!(await reader.read()).done);
+      });
+      const reading = yield* drained.pipe(Effect.forkScoped);
+      yield* Deferred.await(shown);
+      if (reason === "the agent hangs up") yield* Effect.promise(() => reader.cancel());
+      else if (reason === "the server gives up") upstream.withdrawForm();
+      else yield* gateway.revokeCredential("credential-antigravity");
+      yield* Deferred.await(withdrawn);
+      if (reason === "the agent hangs up") {
+        // The server still waits on its form, so it hears that nobody will answer.
+        assert.deepInclude(yield* Effect.promise(upstream.nextAnswer), {
+          id: "form-1",
+          result: { action: "cancel" },
+        });
+        return;
+      }
+      if (reason === "the credential is revoked") yield* Fiber.join(reading);
+      assert.lengthOf(upstream.hits, 2);
+    }).pipe(Effect.scoped),
 );
 
 it.live("never follows an upstream redirect with the token", () =>

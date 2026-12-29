@@ -469,6 +469,8 @@ export function makeAntigravityAcpAdapterFlavor(
     backgroundTasksEndWithProcess: true,
     deferFinalizeForBackgroundWork: true,
     wakeOnDetachedRequest: true,
+    // agy 1.6.4 under `agy acp` answers every MCP `elicitation/create` with a cancel by itself.
+    dismissesMcpForms: true,
     replyEndsWithUsageUpdate: true,
     toolOutlivesPrompt: antigravityToolOutlivesPrompt,
     // agy sometimes loses the terminal update or wake for a background command, which would

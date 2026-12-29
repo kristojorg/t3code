@@ -4753,12 +4753,18 @@ describe("AcpAdapter", () => {
               | (Extract<typeof e, { type: "turn_item.updated" }> & {
                   readonly turnItem: Extract<
                     Extract<typeof e, { type: "turn_item.updated" }>["turnItem"],
-                    { type: "user_input_request" }
+                    { type: "user_input_request" | "approval_request" }
                   >;
                 }) =>
               e.type === "turn.terminal" ||
-              (e.type === "turn_item.updated" && e.turnItem.type === "user_input_request"),
+              (e.type === "turn_item.updated" &&
+                (e.turnItem.type === "user_input_request" ||
+                  e.turnItem.type === "approval_request")),
           );
+          if (first.type === "turn_item.updated" && first.turnItem.type === "approval_request") {
+            yield* t1.respond({ requestId: first.turnItem.requestId, decision: "accept" });
+            yield* t1.awaitTerminal();
+          }
           if (first.type === "turn_item.updated" && first.turnItem.type === "user_input_request") {
             const answers = opts.answer?.(first.turnItem.questions);
             yield* t1.respond({
@@ -4805,6 +4811,11 @@ describe("AcpAdapter", () => {
           })).response,
           { action: "decline" },
         );
+        // A form without fields has no question to show, so it asks for a plain yes.
+        assert.deepStrictEqual((yield* runForm({ type: "object", properties: {} })).response, {
+          action: "accept",
+          content: {},
+        });
         const auto = yield* runForm(
           { type: "object", properties: { approved: { type: "boolean" } } },
           { runtimeMode: "full-access", meta: { codex_approval_kind: "mcp_tool_call" } },
@@ -4812,6 +4823,95 @@ describe("AcpAdapter", () => {
         assert.isEmpty(auto.requests);
         assert.equal(auto.response?.action, "accept");
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("shows the forms of MCP servers its agent dismisses, until nobody waits for them", () =>
+    Effect.gen(function* () {
+      const finish = yield* Deferred.make<void>();
+      const acp = yield* openAcpHarness({
+        runtimeMode: "full-access",
+        flavor: { dismissesMcpForms: true },
+        runtime: { onPrompt: () => Deferred.await(finish).pipe(Effect.as(END_TURN)) },
+      });
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const presenter = yield* mcpSessions.elicitationPresenter(acp.threadId);
+      assert.isTrue(presenter?.agentDismissesForms);
+      const present = (requestedSchema: object) =>
+        presenter!.present({ serverName: "executor", message: "Send it?", requestedSchema });
+      // An empty form and one that only takes a note are both a yes or no.
+      const confirm = { type: "object", properties: { note: { type: "string" } } };
+      assert.deepStrictEqual(yield* present(confirm), { action: "cancel" });
+
+      const t1 = yield* acp.thread.startTurn("go");
+      const seen = new Set<string>();
+      const nextCard = acp.harness
+        .awaitEventOf(
+          "turn_item.updated",
+          ({ turnItem: item }) =>
+            (item.type === "approval_request" || item.type === "user_input_request") &&
+            item.status === "waiting" &&
+            !seen.has(item.requestId),
+        )
+        .pipe(
+          Effect.map(({ turnItem: item }) => {
+            if (item.type !== "approval_request" && item.type !== "user_input_request") {
+              throw new Error("Expected a request card");
+            }
+            seen.add(item.requestId);
+            return { id: item.requestId, item };
+          }),
+        );
+      const cancelled = (requestId: string) =>
+        acp.harness.awaitEventOf(
+          "turn_item.updated",
+          ({ turnItem: item }) =>
+            "requestId" in item && item.requestId === requestId && item.status === "cancelled",
+        );
+
+      // Full Access doesn't answer what a server asks a person.
+      for (const [decision, answer] of [
+        ["accept", { action: "accept", content: {} }],
+        ["decline", { action: "decline" }],
+      ] as const) {
+        const asking = yield* present(confirm).pipe(Effect.forkScoped);
+        const card = yield* nextCard;
+        assert.deepInclude(card.item, {
+          requestKind: "mcp-elicitation",
+          prompt: "Send it?",
+          appName: "executor",
+        });
+        yield* t1.respond({ requestId: card.id, decision });
+        assert.deepStrictEqual(yield* Fiber.join(asking), answer);
+      }
+
+      const valued = yield* present({
+        type: "object",
+        properties: { count: { type: "integer" } },
+        required: ["count"],
+      }).pipe(Effect.forkScoped);
+      yield* t1.respond({ requestId: (yield* nextCard).id, answers: { count: "3" } });
+      assert.deepStrictEqual(yield* Fiber.join(valued), {
+        action: "accept",
+        content: { count: 3 },
+      });
+
+      const abandoned = yield* present(confirm).pipe(Effect.forkScoped);
+      const abandonedCard = yield* nextCard;
+      yield* Fiber.interrupt(abandoned);
+      yield* cancelled(abandonedCard.id);
+      const late = yield* t1
+        .respond({ requestId: abandonedCard.id, decision: "accept" })
+        .pipe(Effect.flip);
+      assert.include(String(late.cause), "No pending ACP runtime request");
+
+      const stopped = yield* present(confirm).pipe(Effect.forkScoped);
+      const stoppedCard = yield* nextCard;
+      const interrupt = yield* t1.interrupt().pipe(Effect.forkScoped);
+      assert.deepStrictEqual(yield* Fiber.join(stopped), { action: "cancel" });
+      yield* cancelled(stoppedCard.id);
+      yield* Deferred.succeed(finish, undefined);
+      yield* Fiber.join(interrupt);
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("retains finalized ACP prompts until every wire call settles", () =>

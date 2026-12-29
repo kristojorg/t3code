@@ -243,6 +243,10 @@ function requiredIds(schema: Readonly<Record<string, unknown>> | undefined): Rea
   );
 }
 
+/** Whether a plain yes answers the form: it has no fields, or none it needs filled in. */
+export const isConfirmationForm = (requestedSchema: unknown): boolean =>
+  requiredIds(unknownRecord(requestedSchema)).size === 0;
+
 /**
  * Applies the schema's `required` list to a form mapped outside `parseElicitationForm`: a single
  * choice the schema leaves optional can be skipped, and one it requires must be answered.

@@ -37,7 +37,7 @@ interface ThreadBinding {
   /** The subset the session was pointed at the gateway for. */
   readonly routed: ReadonlySet<string>;
   /** Upstream MCP session ids each routed server issued to this credential. */
-  readonly sessions: Map<string, Set<string>>;
+  readonly sessions: Map<string, Map<string, McpGatewaySession>>;
   /** Routed servers T3 holds no usable grant for, as the relay last found. */
   readonly signInRequired: Set<string>;
   /** Done once the binding is replaced or revoked; open relays end with it. */
@@ -55,14 +55,20 @@ export interface McpGatewayRouteInput {
   readonly tools: McpProviderSessionTools;
 }
 
+export interface McpGatewaySession {
+  /** T3 offered to show this session's forms, so the agent never sees one. */
+  readonly answersForms: boolean;
+}
+
 export interface McpGatewayRoute {
   readonly upstream: McpGatewayUpstream;
   /** Completes when the route stops being authorized: revoked, replaced, or settings changed. */
   readonly ended: Effect.Effect<void>;
   /** False once `ended` has completed. */
   readonly active: Effect.Effect<boolean>;
-  readonly ownsSession: (sessionId: string) => boolean;
-  readonly claimSession: (sessionId: string) => void;
+  /** An upstream session this credential opened; undefined for any other. */
+  readonly session: (sessionId: string) => McpGatewaySession | undefined;
+  readonly claimSession: (sessionId: string, session: McpGatewaySession) => void;
   /** Records whether the upstream needs T3 to sign it in again. */
   readonly setSignInRequired: (required: boolean) => void;
   readonly dropSession: (sessionId: string) => void;
@@ -247,7 +253,7 @@ const make = Effect.gen(function* () {
     if (target === undefined) return undefined;
     const epoch = yield* Ref.get(policyEpoch);
     const serverEnded = yield* serverEpoch(name);
-    const sessions = binding.sessions.get(name) ?? new Set<string>();
+    const sessions = binding.sessions.get(name) ?? new Map<string, McpGatewaySession>();
     binding.sessions.set(name, sessions);
     return {
       upstream: target,
@@ -261,8 +267,9 @@ const make = Effect.gen(function* () {
         Deferred.isDone(epoch),
         Deferred.isDone(serverEnded),
       ]).pipe(Effect.map((done) => !done.some(Boolean))),
-      ownsSession: (sessionId: string) => sessions.has(sessionId),
-      claimSession: (sessionId: string) => void sessions.add(sessionId),
+      session: (sessionId: string) => sessions.get(sessionId),
+      claimSession: (sessionId: string, session: McpGatewaySession) =>
+        void sessions.set(sessionId, session),
       setSignInRequired: (required: boolean) =>
         void (required ? binding.signInRequired.add(name) : binding.signInRequired.delete(name)),
       dropSession: (sessionId: string) => void sessions.delete(sessionId),

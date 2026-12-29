@@ -145,6 +145,7 @@ import {
   unknownRecord,
 } from "./clientPolicy.ts";
 import {
+  isConfirmationForm,
   parseElicitationForm,
   withOptionalChoices,
   type ElicitationQuestionForm,
@@ -900,6 +901,8 @@ export interface AcpAdapterFlavor {
   readonly enablePostSettleContinuation?: AcpNegotiatedFlag;
   /** Background commands live in the agent process and die if idle release closes it. */
   readonly backgroundTasksEndWithProcess?: true;
+  /** The agent offers MCP servers to show their forms, but dismisses each one unseen. */
+  readonly dismissesMcpForms?: true;
   /** A native request after prompt settlement starts a continuation before it is handled. */
   readonly wakeOnDetachedRequest?: boolean;
   /** Settle on native idle after the accepted user echo, only on negotiated ACP v2. */
@@ -2682,6 +2685,12 @@ type AcpCarryoverSubagents = {
   readonly subagents: ReadonlyArray<ActiveAcpSubagent>;
 };
 
+const ELICITATION_APPROVAL_OPTIONS: ReadonlyArray<ProviderApprovalOption> = [
+  { decision: "cancel", label: "Cancel" },
+  { decision: "decline", label: "Decline" },
+  { decision: "accept", label: "Approve" },
+];
+
 type PendingRuntimeRequest = {
   readonly generation: number;
   readonly nativeResponseAcknowledgement: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
@@ -3578,6 +3587,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return updated;
             });
           });
+        const settleNativeResponse = (transportRequestId: string) =>
+          Ref.modify(nativeResponseAcknowledgements, (current) => {
+            const updated = new Map(current);
+            updated.delete(transportRequestId);
+            return [current.get(transportRequestId)?.acknowledgement, updated] as const;
+          }).pipe(
+            Effect.flatMap((acknowledgement) =>
+              acknowledgement === undefined
+                ? Effect.void
+                : Deferred.succeed(acknowledgement, undefined),
+            ),
+          );
         const acknowledgeNativeResponse = (generation: number) =>
           runRuntimeCallbackAtGeneration(generation, Effect.void).pipe(
             Effect.flatMap((registered) =>
@@ -8860,21 +8881,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           return context;
         });
 
-        const beginApprovalRequest = Effect.fnUntraced(function* (
+        const showApprovalCard = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
-          params: EffectAcpSchema.RequestPermissionRequest,
+          card: {
+            readonly nativeRequestId: string;
+            readonly requestKind: ProviderRequestKind;
+            readonly prompt: string | undefined;
+            readonly options: ReadonlyArray<ProviderApprovalOption> | undefined;
+            readonly appName?: string;
+          },
           generation: number,
           transportRequestId: string,
         ) {
           yield* closeTextStreams(context);
-          const parsed = parsePermissionRequest(params);
-          const tracked =
-            params.sessionId === (yield* Ref.get(activeSessionId))
-              ? context.tools.get(params.toolCall.toolCallId)
-              : undefined;
-          const presentation = flavor.approvalPresentation?.(params, parsed, tracked);
-          const approvalOptions = flavor.approvalOptions?.(params);
-          const nativeRequestId = params.toolCall.toolCallId;
+          const { nativeRequestId, requestKind, prompt, appName, options: approvalOptions } = card;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
             driver,
             providerTurnId: context.providerTurnId,
@@ -8892,8 +8912,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           const now = yield* DateTime.now;
           const nodeId = idAllocator.derive.approvalNode({ requestId });
-          const requestKind = presentation?.requestKind ?? providerRequestKind(parsed.kind);
-          const prompt = presentation?.prompt ?? parsed.detail;
           const nativeItemRef = { driver, nativeId: nativeRequestId, strength: "weak" as const };
           const ordinal = yield* resolveItemOrdinal(
             context,
@@ -8949,6 +8967,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             requestId,
             requestKind,
             ...(prompt === undefined ? {} : { prompt }),
+            ...(appName === undefined ? {} : { appName }),
             ...(approvalOptions === undefined ? {} : { options: approvalOptions }),
           };
           yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -8988,6 +9007,31 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             nativeResponseAcknowledgement,
             requestId,
           } as const;
+        });
+
+        const beginApprovalRequest = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          params: EffectAcpSchema.RequestPermissionRequest,
+          generation: number,
+          transportRequestId: string,
+        ) {
+          const parsed = parsePermissionRequest(params);
+          const tracked =
+            params.sessionId === (yield* Ref.get(activeSessionId))
+              ? context.tools.get(params.toolCall.toolCallId)
+              : undefined;
+          const presentation = flavor.approvalPresentation?.(params, parsed, tracked);
+          return yield* showApprovalCard(
+            context,
+            {
+              nativeRequestId: params.toolCall.toolCallId,
+              requestKind: presentation?.requestKind ?? providerRequestKind(parsed.kind),
+              prompt: presentation?.prompt ?? parsed.detail,
+              options: flavor.approvalOptions?.(params),
+            },
+            generation,
+            transportRequestId,
+          );
         });
 
         const beginUserInputRequest = Effect.fnUntraced(function* (
@@ -9132,6 +9176,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (Option.isNone(pending)) return Effect.never;
                 const { answers, requestId } = pending.value;
                 return Deferred.await(answers).pipe(
+                  Effect.onInterrupt(() => withdrawRuntimeRequest(generation, requestId)),
                   Effect.flatMap((result) =>
                     runRuntimeCallbackAtGeneration(generation, Effect.succeed(result)).pipe(
                       Effect.flatMap((checked) =>
@@ -9167,6 +9212,113 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           ),
         );
 
+        const elicitationId = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          yield* applySteerBoundaryUserInputRequest(context);
+          const ordinal = yield* Ref.getAndUpdate(nextElicitationOrdinal, (current) => current + 1);
+          // An ACP session survives a restart, but this counter starts over.
+          return `${context.nativeTurnId}:elicitation:${ordinal}`;
+        });
+
+        const requestElicitationAnswers = (
+          generation: number,
+          questions: ReadonlyArray<OrchestrationV2UserInputQuestion>,
+          transportRequestId: string,
+        ) =>
+          requestUserInputWithAdmission(
+            generation,
+            (context) =>
+              elicitationId(context).pipe(
+                Effect.map((id) => ({ nativeItemId: id, nativeRequestId: id, questions })),
+              ),
+            transportRequestId,
+          );
+
+        const cancelRuntimeRequest = Effect.fnUntraced(function* (request: PendingRuntimeRequest) {
+          const cancelled = yield* request.type === "approval"
+            ? Deferred.succeed(request.decision, "cancel")
+            : Deferred.succeed(request.answers, null);
+          if (!cancelled) return;
+          const now = yield* DateTime.now;
+          yield* emitProviderEvent({
+            type: "runtime_request.updated",
+            driver,
+            threadId: request.node.threadId,
+            runtimeRequest: { ...request.runtimeRequest, status: "cancelled", resolvedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver,
+            node: { ...request.node, status: "cancelled", completedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              ...request.turnItem,
+              status: "cancelled",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+
+        /** Takes back a card whose asker stopped waiting; nothing would receive its answer. */
+        const withdrawRuntimeRequest = (generation: number, requestId: RuntimeRequestId) =>
+          runRuntimeCallbackAtGeneration(
+            generation,
+            Ref.modify(pendingRuntimeRequests, (current) => {
+              const updated = new Map(current);
+              updated.delete(String(requestId));
+              return [current.get(String(requestId)), updated] as const;
+            }).pipe(
+              Effect.flatMap((request) =>
+                request === undefined ? Effect.void : cancelRuntimeRequest(request),
+              ),
+            ),
+          ).pipe(Effect.asVoid);
+
+        /** Asks a plain yes or no: a form without fields has no question to show. */
+        const requestElicitationApproval = Effect.fn("AcpAdapter.requestElicitationApproval")(
+          function* (
+            generation: number,
+            card: { readonly message: string; readonly appName?: string },
+            transportRequestId: string,
+          ) {
+            if (!(yield* awaitRequestTurn(generation))) return "cancel";
+            const shown = yield* runRuntimeCallbackAtGeneration(
+              generation,
+              Effect.gen(function* () {
+                const context = yield* activeContext;
+                return yield* showApprovalCard(
+                  context,
+                  {
+                    nativeRequestId: yield* elicitationId(context),
+                    requestKind: "mcp-elicitation",
+                    prompt: card.message,
+                    options: ELICITATION_APPROVAL_OPTIONS,
+                    ...(card.appName === undefined ? {} : { appName: card.appName }),
+                  },
+                  generation,
+                  transportRequestId,
+                );
+              }),
+            );
+            if (Option.isNone(shown)) return yield* Effect.never;
+            const { decision, requestId } = shown.value;
+            // Answered or not, this leaves nothing pending: a card already settled stays as it is.
+            return yield* Deferred.await(decision).pipe(
+              Effect.ensuring(withdrawRuntimeRequest(generation, requestId)),
+            );
+          },
+          Effect.mapError(
+            (cause) =>
+              new EffectAcpErrors.AcpTransportError({
+                detail: "Failed to ask for approval of an elicitation",
+                cause,
+              }),
+          ),
+        );
+
         const cancelPendingRuntimeRequests = Effect.fnUntraced(function* (
           options: { readonly stopMcpCalls: boolean } = { stopMcpCalls: true },
         ) {
@@ -9181,50 +9333,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             [...current.values()],
             new Map<string, PendingRuntimeRequest>(),
           ]);
-          if (requests.length === 0) return;
-
-          const now = yield* DateTime.now;
-          yield* Effect.forEach(
-            requests,
-            (request) =>
-              Effect.gen(function* () {
-                const cancelled = yield* request.type === "approval"
-                  ? Deferred.succeed(request.decision, "cancel")
-                  : Deferred.succeed(request.answers, null);
-                if (!cancelled) return;
-
-                yield* emitProviderEvent({
-                  type: "runtime_request.updated",
-                  driver,
-                  threadId: request.node.threadId,
-                  runtimeRequest: {
-                    ...request.runtimeRequest,
-                    status: "cancelled",
-                    resolvedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "node.updated",
-                  driver,
-                  node: {
-                    ...request.node,
-                    status: "cancelled",
-                    completedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "turn_item.updated",
-                  driver,
-                  turnItem: {
-                    ...request.turnItem,
-                    status: "cancelled",
-                    completedAt: now,
-                    updatedAt: now,
-                  },
-                });
-              }),
-            { concurrency: 1, discard: true },
-          );
+          yield* Effect.forEach(requests, cancelRuntimeRequest, { concurrency: 1, discard: true });
         });
 
         const mutateCarryoverSubagentStatus = Effect.fnUntraced(function* (
@@ -10121,24 +10230,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         },
                       };
               if (form === undefined) return { action: "decline" } as const;
+              if (form.questions.length === 0) {
+                const decision = yield* requestElicitationApproval(
+                  handlerGeneration,
+                  { message: params.message },
+                  transportRequestId,
+                );
+                yield* acknowledgeNativeResponse(handlerGeneration);
+                if (decision === "decline" || decision === "cancel") return { action: decision };
+                return form.respond({});
+              }
 
-              const userInput = yield* requestUserInputWithAdmission(
+              const userInput = yield* requestElicitationAnswers(
                 handlerGeneration,
-                (context) =>
-                  Effect.gen(function* () {
-                    yield* applySteerBoundaryUserInputRequest(context);
-                    const ordinal = yield* Ref.getAndUpdate(
-                      nextElicitationOrdinal,
-                      (current) => current + 1,
-                    );
-                    // An ACP session survives a restart, but this counter starts over.
-                    const nativeRequestId = `${context.nativeTurnId}:elicitation:${ordinal}`;
-                    return {
-                      nativeItemId: nativeRequestId,
-                      nativeRequestId,
-                      questions: form.questions,
-                    };
-                  }),
+                form.questions,
                 transportRequestId,
               );
               const response =
@@ -10196,6 +10301,51 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ).pipe(Effect.asVoid),
             });
           }
+        });
+
+        const presentMcpForm = Effect.fn("AcpAdapter.presentMcpForm")(function* (
+          mcpForm: McpProviderSessions.McpElicitationForm,
+        ) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          const { message, requestedSchema, serverName: appName } = mcpForm;
+          // No agent request carries this one, so nothing else marks its answer as delivered.
+          const requestId = `mcp-gateway:${yield* random.uuidV4()}`;
+          const asked = Effect.gen(function* () {
+            if (isConfirmationForm(requestedSchema)) {
+              const decision = yield* requestElicitationApproval(
+                generation,
+                { message, appName },
+                requestId,
+              );
+              return decision === "decline" || decision === "cancel"
+                ? { action: decision }
+                : { action: "accept" as const, content: {} };
+            }
+            const form = parseElicitationForm(requestedSchema, message);
+            if (form === undefined) return { action: "cancel" as const };
+            const { answers } = yield* requestElicitationAnswers(
+              generation,
+              form.questions,
+              requestId,
+            );
+            const content = answers === null ? undefined : form.content(answers);
+            return content === undefined
+              ? { action: "cancel" as const }
+              : { action: "accept" as const, content };
+          });
+          return yield* asked.pipe(
+            Effect.ensuring(settleNativeResponse(requestId)),
+            holdingAgentRequest(generation),
+            Effect.catch((error) =>
+              Effect.logWarning("Dismissed an MCP form T3 couldn't show.", { error }).pipe(
+                Effect.as({ action: "cancel" as const }),
+              ),
+            ),
+          );
+        });
+        yield* mcpSessions.presentElicitations(input.threadId, {
+          present: presentMcpForm,
+          agentDismissesForms: flavor.dismissesMcpForms === true,
         });
 
         const makeRuntimeMcpBridge = Effect.fnUntraced(function* (

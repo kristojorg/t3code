@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Option from "effect/Option";
+import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -64,6 +65,24 @@ export interface T3ApprovalRequest {
 export interface KeptApprovalRequest extends T3ApprovalRequest {
   readonly id: string;
   readonly approved?: boolean | undefined;
+}
+
+/** A form an MCP server asks a person to answer, as `elicitation/create` carries it. */
+export interface McpElicitationForm {
+  readonly serverName: string;
+  readonly message: string;
+  readonly requestedSchema: unknown;
+}
+
+export type McpElicitationAnswer =
+  | { readonly action: "accept"; readonly content: Readonly<Record<string, unknown>> }
+  | { readonly action: "decline" | "cancel" };
+
+export interface McpElicitationPresenter {
+  /** Shows the form in the thread and waits for the answer. Interrupting it withdraws the card. */
+  readonly present: (form: McpElicitationForm) => Effect.Effect<McpElicitationAnswer>;
+  /** The agent tells MCP servers it shows forms, yet dismisses each one unseen. */
+  readonly agentDismissesForms: boolean;
 }
 
 interface ToolResultState {
@@ -228,6 +247,15 @@ export class McpProviderSessions extends Context.Service<
       message: string,
       approved: boolean,
     ) => Effect.Effect<void>;
+    // Some agents never offer to show the forms MCP servers ask for, or dismiss them. Their
+    // adapter shows them instead while its session lasts, and T3's gateway brings them here.
+    readonly presentElicitations: (
+      threadId: ThreadId,
+      presenter: McpElicitationPresenter,
+    ) => Effect.Effect<void, never, Scope.Scope>;
+    readonly elicitationPresenter: (
+      threadId: ThreadId,
+    ) => Effect.Effect<McpElicitationPresenter | undefined>;
     // Ends the request and returns it as it was, with the person's answer if one was given.
     readonly takeApprovalRequest: (
       threadId: ThreadId,
@@ -397,6 +425,9 @@ const make = Effect.gen(function* () {
   });
   const approvalRequestsShownBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
   const toolResultImagesRecoveredBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
+  const elicitationPresenters = yield* Ref.make<ReadonlyMap<ThreadId, McpElicitationPresenter>>(
+    new Map(),
+  );
   const withoutThread = <A>(kept: ReadonlyMap<ThreadId, A>, threadId: ThreadId) => {
     const next = new Map(kept);
     next.delete(threadId);
@@ -751,6 +782,23 @@ const make = Effect.gen(function* () {
             ),
           };
         });
+      },
+    ),
+    presentElicitations: Effect.fn("McpProviderSessions.presentElicitations")(
+      function (threadId, presenter) {
+        return Effect.acquireRelease(
+          Ref.update(elicitationPresenters, (current) => new Map(current).set(threadId, presenter)),
+          () =>
+            // A session that replaced this one has its own.
+            Ref.update(elicitationPresenters, (current) =>
+              current.get(threadId) === presenter ? withoutThread(current, threadId) : current,
+            ),
+        );
+      },
+    ),
+    elicitationPresenter: Effect.fn("McpProviderSessions.elicitationPresenter")(
+      function (threadId) {
+        return Ref.get(elicitationPresenters).pipe(Effect.map((current) => current.get(threadId)));
       },
     ),
     takeApprovalRequest: Effect.fn("McpProviderSessions.takeApprovalRequest")(takeApprovalRequest),
