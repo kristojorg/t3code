@@ -74,6 +74,7 @@ describe("Antigravity process environment", () => {
       ELECTRON_RUN_AS_NODE: "0",
       CHROME_CRASHPAD_PIPE_NAME: "\\\\.\\pipe\\crashpad_50144_ZUJNJELFHHXPBIRT",
       chrome_crashpad_pipe_name: "\\\\.\\pipe\\crashpad_stale_alias",
+      ANTIGRAVITY_SERVER_CSRF_TOKEN: "do-not-share-between-processes",
       CUSTOM_SETTING: "keep-this",
     };
     const original = { ...baseEnv };

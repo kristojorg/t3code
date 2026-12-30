@@ -779,7 +779,7 @@ export const antigravityProfileMcpPollSchedule = Schedule.spaced(
 // agy registers profile MCP tools asynchronously. The language server in this process knows
 // which servers have settled; the shared schema cache belongs to the whole profile.
 export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
-  function* (profileDirectory: string, logFile: string) {
+  function* (profileDirectory: string, logFile: string, csrfToken?: string) {
     const fs = yield* FileSystem.FileSystem;
     const names = yield* readAntigravityProfileMcpNames(profileDirectory);
     if (names.length === 0) return;
@@ -793,22 +793,33 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
     );
     if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
 
+    let unauthorized = false;
     const settled = HttpClient.post(
       `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
       {
-        headers: { "Connect-Protocol-Version": "1" },
+        headers: {
+          "Connect-Protocol-Version": "1",
+          ...(csrfToken === undefined ? {} : { "x-antigravity-csrf-token": csrfToken }),
+        },
         body: HttpBody.text("{}", "application/json"),
       },
     ).pipe(
-      Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
-      Effect.map(({ states = [] }) => {
-        const complete = new Set(
-          states
-            .filter(({ status }) => terminalProfileMcpStatuses.has(status))
-            .map(({ spec }) => spec.serverName),
-        );
-        return names.every((name) => complete.has(name));
+      Effect.flatMap((response) => {
+        // A refused request says nothing about the servers, so it is never taken for "settled".
+        unauthorized = response.status === 401;
+        return unauthorized
+          ? Effect.succeed(false)
+          : HttpClientResponse.filterStatusOk(response).pipe(
+              Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
+              Effect.map(({ states = [] }) => {
+                const complete = new Set(
+                  states
+                    .filter(({ status }) => terminalProfileMcpStatuses.has(status))
+                    .map(({ spec }) => spec.serverName),
+                );
+                return names.every((name) => complete.has(name));
+              }),
+            );
       }),
       Effect.orElseSucceed(() => true),
     );
@@ -819,5 +830,10 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provide(FetchHttpClient.layer),
     );
+    if (unauthorized) {
+      yield* Effect.logWarning(
+        "Antigravity refused T3's request for MCP server states; its MCP tools may be missing from the first turn",
+      );
+    }
   },
 );

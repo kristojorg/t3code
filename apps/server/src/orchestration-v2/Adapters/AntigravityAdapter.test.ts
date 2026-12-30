@@ -794,7 +794,8 @@ describe("AntigravityAdapter compaction", () => {
 });
 
 describe("AntigravityAdapter profile MCP wait", () => {
-  it.live.each(["ready", "stopped"] as const)(
+  // "refused": agy 1.6 answers 401 without its CSRF token, which must not pass for "settled".
+  it.live.each(["ready", "stopped", "refused"] as const)(
     "keeps another process's cache from releasing a prompt that is $0",
     (outcome) =>
       Effect.gen(function* () {
@@ -813,6 +814,7 @@ describe("AntigravityAdapter profile MCP wait", () => {
         );
         const checked = Promise.withResolvers<void>();
         let serverReady = false;
+        let csrfToken: string | undefined;
         const requests: Array<string | undefined> = [];
         const server = yield* Effect.acquireRelease(
           Effect.promise(
@@ -821,6 +823,16 @@ describe("AntigravityAdapter profile MCP wait", () => {
                 const srv = NodeHttp.createServer((request, response) => {
                   requests.push(request.url);
                   response.setHeader("Content-Type", "application/json");
+                  if (
+                    csrfToken === undefined ||
+                    request.headers["x-antigravity-csrf-token"] !== csrfToken ||
+                    (outcome === "refused" && !serverReady)
+                  ) {
+                    response.statusCode = 401;
+                    response.end('{"code":"unauthenticated","message":"missing CSRF token"}');
+                    checked.resolve();
+                    return;
+                  }
                   response.end(
                     encodeJson({
                       states: [
@@ -859,9 +871,10 @@ describe("AntigravityAdapter profile MCP wait", () => {
           path,
           host: undefined as never,
           selfInvocation: undefined as never,
-          makeRuntime: ({ profileMcpLogFile }) =>
+          makeRuntime: ({ profileMcpLogFile, profileMcpCsrfToken }) =>
             Effect.gen(function* () {
               assert.isDefined(profileMcpLogFile);
+              csrfToken = profileMcpCsrfToken;
               yield* fileSystem.makeDirectory(path.dirname(profileMcpLogFile!), {
                 recursive: true,
               });
