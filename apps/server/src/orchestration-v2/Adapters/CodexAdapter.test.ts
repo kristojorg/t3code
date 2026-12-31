@@ -2092,11 +2092,13 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         });
       assert.equal(new Set(limits).size, 3);
       assert.deepEqual(config["mcp_servers.shared"], {
+        enabled: true,
         command: "node",
         args: ["shared.js"],
         env: { SOURCE: "pilot", T3CODE_THREAD_ID: `thread-${scenario}`, T3CODE_MCP_SERVER: "1" },
       });
       assert.deepEqual(config["mcp_servers.managed"], {
+        enabled: true,
         command: "node",
         args: [],
         env: { T3CODE_THREAD_ID: `thread-${scenario}`, T3CODE_MCP_SERVER: "1" },
@@ -2108,10 +2110,12 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       assert.deepEqual(relayed, ["managed", "devtools"]);
       assert.equal(config["mcp_servers.remote.enabled"], false);
       assert.deepEqual(config["mcp_servers.linear"], {
+        enabled: true,
         url: "https://mcp.linear.app/mcp",
         http_headers: { Authorization: "Bearer lin" },
       });
       assert.deepEqual(config["mcp_servers.gmail"], {
+        enabled: true,
         url: "https://gmailmcp.googleapis.com/mcp/v1",
         http_headers: {},
         oauth: { client_id: "client-id", client_secret: "client-secret" },

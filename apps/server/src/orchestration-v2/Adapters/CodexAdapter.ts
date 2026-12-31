@@ -2104,11 +2104,13 @@ function codexUserMcpServers(
       !codexServers?.all.includes(name) ||
       codexServers.stdio.includes(name) === (transport.type === "stdio"),
   );
+  // Codex merges its own entry of the same name, so one that is off there needs `enabled` here.
   return Object.fromEntries(
     mergeable.map((server) => [
       `mcp_servers.${server.name}`,
       server.transport.type === "stdio"
         ? {
+            enabled: true,
             command: server.transport.command,
             args: [...server.transport.args],
             env: {
@@ -2127,6 +2129,7 @@ function codexUserMcpServers(
               : {}),
           }
         : {
+            enabled: true,
             url: server.transport.url,
             http_headers: mcpServerVariableRecord(server.transport.headers),
             ...(server.transport.oauth === undefined
